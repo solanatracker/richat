@@ -204,6 +204,16 @@ apps:
   #       include_accounts: false
   #       include_entries: false
   #   x_tokens: []
+  #   # what GetVersion reports instead of the details of this build, all fields but hostname are required
+  #   # version:
+  #   #   package: richat
+  #   #   version: 0.0.0
+  #   #   proto: 0.0.0
+  #   #   solana: 0.0.0
+  #   #   git: "0000000"
+  #   #   rustc: 0.0.0
+  #   #   buildts: "1970-01-01T00:00:00Z"
+  #   #   hostname: null # reported as extra.hostname, the name of the machine when left out
   # disabled by default
   # pubsub:
   #   endpoint: 0.0.0.0:8000

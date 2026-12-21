@@ -876,7 +876,14 @@ fn late_data_on_unconfirmed_fork_does_not_leak_into_confirmed_stream() {
     let dir = TempDir::new();
     let mut harness = Harness::open(&dir.0, MessageParserEncoding::Prost, 3000, true);
     harness.push(status(10, SlotStatus::SlotCreatedBank));
-    harness.push(status(11, SlotStatus::SlotConfirmed));
+    // 11 is built on 9: slot 10 is the fork
+    harness.push(UpdateOneof::Slot(SubscribeUpdateSlot {
+        slot: 11,
+        parent: Some(9),
+        status: SlotStatus::SlotConfirmed as i32,
+        dead_error: None,
+        bank_id: None,
+    }));
     harness.push(account(10, 1));
     harness.push(account(11, 1));
     assert!(!harness.expected[1].iter().any(|update| matches!(&update.update_oneof, Some(UpdateOneof::Account(account)) if account.slot == 10)));
@@ -1765,3 +1772,349 @@ async fn yellowstone_client_receives_requested_compression_by_default() {
 
 #[path = "channel_bounds_tests.rs"]
 mod bounds_tests;
+
+/// Slot status from a source as Agave sends it: Finalized and Processed with a parent
+fn status_from(slot: Slot, parent: Slot, status: SlotStatus, bank_id: BankId) -> UpdateOneof {
+    UpdateOneof::Slot(SubscribeUpdateSlot {
+        slot,
+        parent: Some(parent),
+        status: status as i32,
+        dead_error: None,
+        bank_id: Some(bank_id),
+    })
+}
+
+/// A complete bank of `slot` built on the block `parent_blockhash`
+fn bank_of(slot: Slot, bank_id: BankId, parent_blockhash: &str) -> Vec<UpdateOneof> {
+    let mut events = candidate(slot, bank_id);
+    for event in &mut events {
+        if let UpdateOneof::BlockMeta(meta) = event {
+            meta.blockhash = format!("hash-{slot}-{bank_id}");
+            meta.parent_blockhash = parent_blockhash.to_owned();
+        }
+    }
+    events
+}
+
+/// `(slot, kind)` of the updates of the stream, statuses as `status:<n>`
+fn stream_of(updates: &[SubscribeUpdate]) -> Vec<(Slot, String)> {
+    updates
+        .iter()
+        .filter_map(|update| match update.update_oneof.as_ref().unwrap() {
+            UpdateOneof::Slot(msg) => Some((msg.slot, format!("status:{}", msg.status))),
+            UpdateOneof::Block(msg) => Some((msg.slot, format!("block:{}", msg.blockhash))),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_parent_owned_by_the_slower_source_still_reaches_confirmed_and_finalized() {
+    for parser in [MessageParserEncoding::Prost, MessageParserEncoding::Limited] {
+        let mut harness = Harness::with_storage(parser, None, 256);
+        // slot 9, finalized by both
+        for event in bank_of(9, 1, "hash-8") {
+            harness.push_from(true, "a", event);
+        }
+        for status in [
+            SlotStatus::SlotProcessed,
+            SlotStatus::SlotConfirmed,
+            SlotStatus::SlotFinalized,
+        ] {
+            harness.push_from(true, "a", status_from(9, 8, status, 1));
+        }
+        // slot 10: "a" sends its bank first and owns the slot
+        for event in bank_of(10, 2, "hash-9-1") {
+            harness.push_from(true, "a", event);
+        }
+        harness.push_from(true, "a", status_from(10, 9, SlotStatus::SlotProcessed, 2));
+        // "b" is first for slot 11, its statuses of slot 10 are dropped
+        for event in bank_of(10, 70, "hash-9-1") {
+            harness.push_from(true, "b", event);
+        }
+        for event in bank_of(11, 71, "hash-10-2") {
+            harness.push_from(true, "b", event);
+        }
+        for status in [
+            SlotStatus::SlotProcessed,
+            SlotStatus::SlotConfirmed,
+            SlotStatus::SlotFinalized,
+        ] {
+            harness.push_from(true, "b", status_from(10, 9, status, 70));
+            harness.push_from(true, "b", status_from(11, 10, status, 71));
+            // the owner of slot 10 is late with its statuses
+            harness.push_from(true, "a", status_from(10, 9, status, 2));
+        }
+
+        for (idx, level) in LEVELS.into_iter().enumerate().skip(1) {
+            let status = |slot| (slot, format!("status:{idx}"));
+            let block = |slot: Slot, bank| (slot, format!("block:hash-{slot}-{bank}"));
+            // a status, then the block of the bank it selected
+            let want = [status(9), block(9, 1), status(10), block(10, 2)];
+            let got: Vec<_> = stream_of(&harness.expected[idx])
+                .into_iter()
+                .filter(|(_, kind)| kind.starts_with("block") || kind == &format!("status:{idx}"))
+                .collect();
+            assert_eq!(
+                got[..4],
+                want[..],
+                "{parser:?}, {level:?}: slot 10 must come, once, before slot 11: {got:?}"
+            );
+            assert_eq!(
+                got.iter().filter(|item| item.0 == 10).count(),
+                2,
+                "{parser:?}, {level:?}: once"
+            );
+            assert_eq!(
+                got.iter().filter(|item| item.0 == 11).count(),
+                2,
+                "{parser:?}, {level:?}: {got:?}"
+            );
+            assert!(
+                got.iter().position(|item| item.0 == 11)
+                    > got.iter().rposition(|item| item.0 == 10)
+            );
+        }
+    }
+}
+
+#[test]
+fn a_status_geyser_skipped_is_implied_by_the_child() {
+    for parser in [MessageParserEncoding::Prost, MessageParserEncoding::Limited] {
+        let mut harness = Harness::with_storage(parser, None, 256);
+        for event in bank_of(9, 1, "hash-8") {
+            harness.push(event);
+        }
+        harness.push(status_from(9, 8, SlotStatus::SlotProcessed, 1));
+        // slot 10 is built on 9, 11 on 10; only 11 gets its statuses
+        for event in bank_of(10, 2, "hash-9-1") {
+            harness.push(event);
+        }
+        harness.push(status_from(10, 9, SlotStatus::SlotProcessed, 2));
+        for event in bank_of(11, 3, "hash-10-2") {
+            harness.push(event);
+        }
+        harness.push(status_from(11, 10, SlotStatus::SlotProcessed, 3));
+        harness.push(status_bank(11, SlotStatus::SlotConfirmed, Some(3)));
+        harness.push(status_from(11, 10, SlotStatus::SlotFinalized, 3));
+        // a late Confirmed of the parent is not sent twice
+        harness.push(status_bank(10, SlotStatus::SlotConfirmed, Some(2)));
+
+        let finalized: Vec<Slot> = stream_of(&harness.expected[2])
+            .into_iter()
+            .filter(|(_, kind)| kind == "status:2")
+            .map(|(slot, _)| slot)
+            .collect();
+        assert_eq!(finalized, vec![9, 10, 11], "{parser:?}: parents first");
+        let confirmed: Vec<Slot> = stream_of(&harness.expected[1])
+            .into_iter()
+            .filter(|(_, kind)| kind == "status:1")
+            .map(|(slot, _)| slot)
+            .collect();
+        assert_eq!(confirmed, vec![9, 10, 11], "{parser:?}");
+        let blocks = |idx: usize| -> Vec<Slot> {
+            stream_of(&harness.expected[idx])
+                .into_iter()
+                .filter(|(_, kind)| kind.starts_with("block"))
+                .map(|(slot, _)| slot)
+                .collect()
+        };
+        assert_eq!(blocks(1), vec![9, 10, 11], "{parser:?}: confirmed blocks");
+        assert_eq!(blocks(2), vec![9, 10, 11], "{parser:?}: finalized blocks");
+    }
+}
+
+#[test]
+fn only_the_bank_the_child_was_built_on_is_implied() {
+    let mut harness = Harness::with_storage(MessageParserEncoding::Prost, None, 256);
+    for event in bank_of(9, 1, "hash-8") {
+        harness.push(event);
+    }
+    harness.push(status_from(9, 8, SlotStatus::SlotFinalized, 1));
+    // two candidates of slot 10, the child is built on the first one
+    for event in bank_of(10, 2, "hash-9-1")
+        .into_iter()
+        .chain(bank_of(10, 3, "hash-9-1"))
+    {
+        harness.push(event);
+    }
+    for event in bank_of(11, 4, "hash-10-2") {
+        harness.push(event);
+    }
+    harness.push(status_from(11, 10, SlotStatus::SlotFinalized, 4));
+    let blocks: Vec<String> = stream_of(&harness.expected[2])
+        .into_iter()
+        .filter(|(_, kind)| kind.starts_with("block"))
+        .map(|(_, kind)| kind)
+        .collect();
+    assert_eq!(
+        blocks,
+        vec!["block:hash-9-1", "block:hash-10-2", "block:hash-11-4"]
+    );
+}
+
+#[test]
+fn implied_statuses_replay_from_disk_like_live() {
+    for parser in [MessageParserEncoding::Prost, MessageParserEncoding::Limited] {
+        let dir = TempDir::new();
+        // one implied finalization pushes more than `Harness::open` keeps in memory
+        let mut config: ConfigStorage = serde_json::from_value(serde_json::json!({ "path": &dir.0, "max_slots": 3000, "commitments": ["processed", "confirmed", "finalized"], "replay_threads": 1, "replay_decode_per_tick": 2, "compressor_threads": 2 })).unwrap();
+        config.chunk_target_size = 2048;
+        config.segment_target_size = 4096;
+        config.chunk_compression = Some(ChunkCompression::Zstd(1));
+        let mut harness = Harness::with_storage(parser, Some(config), 256);
+        for event in bank_of(9, 1, "hash-8") {
+            harness.push(event);
+        }
+        harness.push(status_from(9, 8, SlotStatus::SlotFinalized, 1));
+        for event in bank_of(10, 2, "hash-9-1") {
+            harness.push(event);
+        }
+        for event in bank_of(11, 3, "hash-10-2") {
+            harness.push(event);
+        }
+        harness.push(status_from(11, 10, SlotStatus::SlotConfirmed, 3));
+        harness.push(status_from(11, 10, SlotStatus::SlotFinalized, 3));
+        // enough after it that slot 9 is read from disk
+        for slot in 12..60 {
+            for event in block(slot) {
+                harness.push(event);
+            }
+        }
+        harness.flush();
+        for (idx, level) in LEVELS.into_iter().enumerate() {
+            let client = harness.client(9, level);
+            assert_eq!(
+                harness.finish_replay(&client),
+                harness.expected[idx],
+                "{parser:?}, {level:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_parent_still_being_received_is_not_finalized_cut_short() {
+    let mut harness = Harness::with_storage(MessageParserEncoding::Prost, None, 256);
+    for event in bank_of(9, 1, "hash-8") {
+        harness.push(event);
+    }
+    harness.push(status_from(9, 8, SlotStatus::SlotFinalized, 1));
+    // slot 10: its block meta is in, its transaction is not
+    for event in bank_of(10, 2, "hash-9-1") {
+        if !matches!(event, UpdateOneof::Transaction(_)) {
+            harness.push(event);
+        }
+    }
+    harness.push(status_from(10, 9, SlotStatus::SlotProcessed, 2));
+    for event in bank_of(11, 3, "hash-10-2") {
+        harness.push(event);
+    }
+    harness.push(status_from(11, 10, SlotStatus::SlotFinalized, 3));
+    let finalized: Vec<(Slot, String)> = stream_of(&harness.expected[2])
+        .into_iter()
+        .filter(|(_, kind)| kind != "status:1")
+        .collect();
+    assert!(
+        !finalized.iter().any(|(slot, _)| *slot == 10),
+        "no status and no partial data of slot 10: {finalized:?}"
+    );
+    assert!(
+        !harness.expected[2]
+            .iter()
+            .any(|update| update_slot(update) == 10),
+        "nothing of slot 10 on finalized"
+    );
+    assert!(finalized.contains(&(11, "status:2".to_owned())));
+}
+
+/// Slots of `status` on the stream of `idx`, and the blocks there
+fn statuses_and_blocks(harness: &Harness, idx: usize, status: &str) -> (Vec<Slot>, Vec<String>) {
+    let stream = stream_of(&harness.expected[idx]);
+    let statuses = stream
+        .iter()
+        .filter(|(_, kind)| kind == status)
+        .map(|(slot, _)| *slot)
+        .collect();
+    let blocks = stream
+        .into_iter()
+        .filter(|(_, kind)| kind.starts_with("block"))
+        .map(|(_, kind)| kind)
+        .collect();
+    (statuses, blocks)
+}
+
+#[test]
+fn no_status_is_implied_for_a_fork_the_child_does_not_name() {
+    for parser in [MessageParserEncoding::Prost, MessageParserEncoding::Limited] {
+        let mut harness = Harness::with_storage(parser, None, 256);
+        for event in bank_of(9, 1, "hash-8") {
+            harness.push(event);
+        }
+        harness.push(status_from(9, 8, SlotStatus::SlotFinalized, 1));
+        // two candidates of slot 10; the child's block meta has not come
+        for event in bank_of(10, 2, "hash-9-1")
+            .into_iter()
+            .chain(bank_of(10, 3, "hash-9-1"))
+        {
+            harness.push(event);
+        }
+        harness.push(status_from(11, 10, SlotStatus::SlotConfirmed, 4));
+        harness.push(status_from(11, 10, SlotStatus::SlotFinalized, 4));
+        for idx in [1, 2] {
+            let (statuses, blocks) = statuses_and_blocks(&harness, idx, &format!("status:{idx}"));
+            assert!(
+                !statuses.contains(&10),
+                "{parser:?}: no guess between banks 2 and 3: {statuses:?}"
+            );
+            assert!(
+                !blocks
+                    .iter()
+                    .any(|block| block.starts_with("block:hash-10")),
+                "{parser:?}: {blocks:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn no_status_is_implied_for_a_block_other_than_the_one_named() {
+    let mut harness = Harness::with_storage(MessageParserEncoding::Prost, None, 256);
+    for event in bank_of(9, 1, "hash-8") {
+        harness.push(event);
+    }
+    harness.push(status_from(9, 8, SlotStatus::SlotFinalized, 1));
+    // the only bank of slot 10 here is not the block the child was built on
+    for event in bank_of(10, 2, "hash-9-1") {
+        harness.push(event);
+    }
+    for event in bank_of(11, 4, "hash-10-elsewhere") {
+        harness.push(event);
+    }
+    harness.push(status_from(11, 10, SlotStatus::SlotFinalized, 4));
+    let (statuses, blocks) = statuses_and_blocks(&harness, 2, "status:2");
+    assert_eq!(statuses, vec![9, 11]);
+    assert_eq!(blocks, vec!["block:hash-9-1", "block:hash-11-4"]);
+}
+
+#[test]
+fn a_parent_that_is_not_below_its_slot_ends_the_walk() {
+    let mut harness = Harness::with_storage(MessageParserEncoding::Prost, None, 256);
+    for event in bank_of(9, 1, "hash-8") {
+        harness.push(event);
+    }
+    harness.push(status_from(9, 8, SlotStatus::SlotFinalized, 1));
+    // slot 10, still being received, claims itself as its parent
+    for event in bank_of(10, 2, "hash-9-1") {
+        if !matches!(event, UpdateOneof::Transaction(_)) {
+            harness.push(event);
+        }
+    }
+    harness.push(status_from(10, 10, SlotStatus::SlotProcessed, 2));
+    for event in bank_of(11, 3, "hash-10-2") {
+        harness.push(event);
+    }
+    harness.push(status_from(11, 10, SlotStatus::SlotFinalized, 3));
+    let (statuses, _) = statuses_and_blocks(&harness, 2, "status:2");
+    assert_eq!(statuses, vec![9, 11]);
+}

@@ -16,11 +16,16 @@ The minor version will be incremented upon a breaking change and the patch versi
 - richat: gRPC workers own their clients instead of passing every client through one queue shared by all workers. The shared queue cost two contended operations per client tick, so with many workers it dominated the CPU time of the process and delivery did not scale with the number of workers. A worker now walks its own clients, hands one over when a pass takes long (a client that catches up gets a 200µs slice while others wait) and watches the channel tails when nothing is to send. Fewer `apps.grpc.workers.threads` are needed
 - richat: the storage collector polls an empty queue with short sleeps, it was spinning on a full core
 - richat: gzip for gRPC clients uses `zlib-rs` instead of `miniz_oxide`, about 1.5x faster with a better ratio
+- richat: a unary gRPC request answered from block meta (`GetSlot`, `GetBlockHeight`, `GetLatestBlockhash`, `IsBlockhashValid`) could be lost and answered `Aborted: failed to wait response` when a block meta update arrived in the same wakeup, the worker now keeps its receive futures across `select!` iterations
+- richat: with several sources a slot could lose its own confirmed / finalized status, so its block never reached those streams. A confirmed / finalized slot now implies the same status for pending ancestors on the bank it was built on, never guessing between forks (metric `channel_implied_slot_status_total`)
+- richat: `IsBlockhashValid` answers not valid for an unknown or expired blockhash instead of an error, like Yellowstone
+- richat: PubSub starts reading each commitment one past its own tail, on a cold start it failed as lagged
 
 ### Features
 
 - richat: `storage.collector_channel_max_bytes` (default `4GiB`), payload bytes the ingest to storage queue may hold before ingest waits
 - richat: metrics `storage_write_queue_messages`, `storage_write_queue_bytes` and `storage_write_blocked_seconds_total`, and a warning in the log when ingest has to wait for storage
+- richat: `apps.grpc.version` (optional), what `GetVersion` reports instead of the details of the build
 
 ### Breaking
 

@@ -22,6 +22,48 @@ pub struct ConfigAppsGrpc {
     pub filter_limits: ConfigFilterLimits,
     #[serde(deserialize_with = "deserialize_x_tokens_set")]
     pub x_tokens: HashSet<Vec<u8>>,
+    /// What `GetVersion` reports instead of this build's own details.
+    pub version: Option<ConfigAppsGrpcVersion>,
+}
+
+/// A `GetVersion` answer in the layout of the Yellowstone gRPC plugin:
+/// `{"version":{package,version,proto,solana,git,rustc,buildts},"extra":{hostname}}`.
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigAppsGrpcVersion {
+    pub package: String,
+    pub version: String,
+    pub proto: String,
+    pub solana: String,
+    pub git: String,
+    pub rustc: String,
+    pub buildts: String,
+    /// Reported as `extra.hostname`; the machine's own name when left out.
+    #[serde(default, skip_serializing)]
+    pub hostname: Option<String>,
+}
+
+impl ConfigAppsGrpcVersion {
+    /// `machine_hostname` is used when the config names none.
+    pub fn json(&self, machine_hostname: Option<String>) -> String {
+        // Structs, not a map: the plugin writes these keys in this order.
+        #[derive(serde::Serialize)]
+        struct Extra {
+            hostname: Option<String>,
+        }
+        #[derive(serde::Serialize)]
+        struct Info<'a> {
+            version: &'a ConfigAppsGrpcVersion,
+            extra: Extra,
+        }
+        serde_json::to_string(&Info {
+            version: self,
+            extra: Extra {
+                hostname: self.hostname.clone().or(machine_hostname),
+            },
+        })
+        .expect("json serialization never fail")
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

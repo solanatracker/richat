@@ -14,7 +14,10 @@ use {
             MessageTransaction,
         },
     },
-    richat_proto::{geyser::SlotStatus, richat::RichatFilter},
+    richat_proto::{
+        geyser::{SlotStatus, SubscribeUpdateBlockMeta},
+        richat::RichatFilter,
+    },
     richat_shared::{
         mutex_lock,
         transports::{RecvError, RecvItem, RecvStream, Subscribe, SubscribeError},
@@ -724,6 +727,131 @@ impl Sender {
     }
 
     pub fn push(&mut self, dedup_required: bool, source_name: &'static str, message: Message) {
+        self.push_message(dedup_required, source_name, message, false);
+    }
+
+    /// Statuses of the ancestors of `slot` that it implies but that were never received,
+    /// oldest first: a slot is confirmed or finalized only with all its ancestors.
+    ///
+    /// Geyser can skip them, and with several sources a parent can lose its own status:
+    /// its bank-scoped messages are taken from the source that sent the first of them, while
+    /// the child's status from another source moves `slot_finalized` past it, so the parent's
+    /// late status is dropped as too old and its block never reaches confirmed / finalized.
+    fn missed_ancestors(
+        &self,
+        slot: Slot,
+        bank_id: Option<BankId>,
+        parent: Option<Slot>,
+        status: SlotStatus,
+    ) -> Vec<(Slot, Option<BankId>, Option<Slot>)> {
+        const MAX_ANCESTORS: usize = 64;
+
+        let child = self.slots.get(&slot);
+        let child_bank = child.map_or(bank_id, |info| info.select_bank(bank_id));
+        let mut parent_blockhash = child.and_then(|info| info.parent_blockhash(child_bank));
+        let mut parent = parent.or_else(|| child.and_then(|info| info.parent_of(child_bank)));
+        let mut ancestors = vec![];
+        // each step goes strictly down, so the walk ends whatever the parents say
+        let mut below = slot;
+        while let Some(ancestor) = parent
+            && ancestor < below
+            && ancestor > self.slot_finalized.max(self.slot_dropped)
+            && ancestors.len() < MAX_ANCESTORS
+            && let Some(info) = self.slots.get(&ancestor)
+        {
+            below = ancestor;
+            // finalized slots leave `slots`, a confirmed one keeps its bank
+            if status == SlotStatus::SlotConfirmed && info.confirmed_bank.is_some() {
+                break;
+            }
+            // The bank the child was built on. Without its block meta, only a bank
+            // nothing contradicts: never a guess between forks.
+            let bank = match parent_blockhash.as_deref() {
+                Some(blockhash) => info.bank_with_blockhash(blockhash).or_else(|| {
+                    info.unambiguous_bank()
+                        .filter(|bank| info.block_meta(*bank).is_none())
+                }),
+                None => info.unambiguous_bank(),
+            };
+            let Some(bank) = bank else {
+                debug!(
+                    slot = ancestor,
+                    "implied status stopped: the child's bank is ambiguous"
+                );
+                counter!(metrics::CHANNEL_IMPLIED_SLOT_STATUS_TOTAL, "commitment" => "ambiguous")
+                    .increment(1);
+                break;
+            };
+            parent_blockhash = info.parent_blockhash(bank);
+            parent = info.parent_of(bank);
+            // Finalized drains the bank: one still being received would reach clients cut
+            // short, with its later messages dropped as too old. It stays without status.
+            if status == SlotStatus::SlotFinalized && info.bank_incomplete(bank) {
+                debug!(
+                    slot = ancestor,
+                    "implied finalized skipped: block not complete yet"
+                );
+                counter!(metrics::CHANNEL_IMPLIED_SLOT_STATUS_TOTAL, "commitment" => "skipped_incomplete")
+                    .increment(1);
+                continue;
+            }
+            ancestors.push((ancestor, bank, parent));
+        }
+        ancestors.reverse();
+        ancestors
+    }
+
+    /// Pushes the statuses `message` implies for its ancestors, see `missed_ancestors`
+    fn push_missed_ancestors(&mut self, source_name: &'static str, message: &MessageSlot) {
+        let status = message.status();
+        if !matches!(
+            status,
+            SlotStatus::SlotConfirmed | SlotStatus::SlotFinalized
+        ) {
+            return;
+        }
+        let ancestors =
+            self.missed_ancestors(message.slot(), message.bank_id(), message.parent(), status);
+        for (slot, bank_id, parent) in ancestors {
+            let statuses: &[SlotStatus] = match status {
+                SlotStatus::SlotFinalized
+                    if self
+                        .slots
+                        .get(&slot)
+                        .is_some_and(|info| info.confirmed_bank.is_none()) =>
+                {
+                    &[SlotStatus::SlotConfirmed, SlotStatus::SlotFinalized]
+                }
+                status => &[status],
+            };
+            for &status in statuses {
+                debug!(slot, ?status, "status implied by a descendant");
+                counter!(
+                    metrics::CHANNEL_IMPLIED_SLOT_STATUS_TOTAL,
+                    "commitment" => if status == SlotStatus::SlotFinalized { "finalized" } else { "confirmed" }
+                )
+                .increment(1);
+                let implied = MessageSlot::Prost {
+                    slot,
+                    parent,
+                    status,
+                    dead_error: None,
+                    bank_id,
+                    created_at: message.created_at().into(),
+                    size: 64,
+                };
+                self.push_message(false, source_name, Message::Slot(implied), true);
+            }
+        }
+    }
+
+    fn push_message(
+        &mut self,
+        dedup_required: bool,
+        source_name: &'static str,
+        message: Message,
+        implied: bool,
+    ) {
         let slot = message.slot();
 
         // early return, probably nothing can be received after finalized slot status?
@@ -860,6 +988,11 @@ impl Sender {
         if messages.is_empty() {
             return;
         }
+        // ancestors first: a client must see a parent's status and block before the child's
+        if !implied && let [ParsedMessage::Slot(msg)] = messages.as_slice() {
+            let msg = Arc::clone(msg);
+            self.push_missed_ancestors(source_name, &msg);
+        }
         // push messages
         let mut replay_lock = mutex_lock(&self.replay);
         let (replay, replay_inserted) = match replay_lock.entry(slot) {
@@ -881,9 +1014,17 @@ impl Sender {
                 .or_insert_with(|| SlotInfo::new(slot, replay.head));
             let slot_index_head = slot_info.index;
             let message_bank_id = message.bank_id();
+            slot_info.note_parent(&message);
             // bank selected by confirmed / finalized status
             let mut commitment_bank_id = None;
             let block_message = if let ParsedMessage::Slot(msg) = &message {
+                if msg.status() == SlotStatus::SlotConfirmed {
+                    // the status a descendant implied went out already
+                    if !implied && slot_info.confirmed_implied {
+                        continue;
+                    }
+                    slot_info.confirmed_implied |= implied && slot_info.confirmed_bank.is_none();
+                }
                 commitment_bank_id = slot_info.commit(msg.status(), message_bank_id);
                 None
             } else {
@@ -1501,6 +1642,10 @@ struct SlotInfo {
     banks: BTreeMap<Option<BankId>, BankInfo>,
     /// banks cleared by `EntryUpdateParent`, all their messages are invalid
     cleared_banks: HashSet<BankId, RandomState>,
+    /// parent slot by bank, from slot statuses and block meta
+    parents: HashMap<Option<BankId>, Slot, RandomState>,
+    /// confirmed status implied by a confirmed / finalized descendant
+    confirmed_implied: bool,
 }
 
 impl SlotInfo {
@@ -1511,6 +1656,96 @@ impl SlotInfo {
             confirmed_bank: None,
             banks: BTreeMap::new(),
             cleared_banks: HashSet::default(),
+            parents: HashMap::default(),
+            confirmed_implied: false,
+        }
+    }
+
+    fn note_parent(&mut self, message: &ParsedMessage) {
+        let parent = match message {
+            ParsedMessage::Slot(msg) => msg.parent(),
+            ParsedMessage::BlockMeta(msg) => match msg.as_ref() {
+                MessageBlockMeta::Limited { block_meta, .. }
+                | MessageBlockMeta::Prost { block_meta, .. } => Some(block_meta.parent_slot),
+            },
+            _ => None,
+        };
+        if let Some(parent) = parent {
+            self.parents.insert(message.bank_id(), parent);
+        }
+    }
+
+    fn parent_of(&self, bank_id: Option<BankId>) -> Option<Slot> {
+        self.parents
+            .get(&bank_id)
+            .or_else(|| self.parents.get(&None))
+            .or_else(|| {
+                let mut parents = self.parents.values();
+                let first = parents.next()?;
+                parents.all(|parent| parent == first).then_some(first)
+            })
+            .copied()
+    }
+
+    fn block_meta(&self, bank_id: Option<BankId>) -> Option<&SubscribeUpdateBlockMeta> {
+        match self.banks.get(&bank_id)?.block_meta.as_deref()? {
+            MessageBlockMeta::Limited { block_meta, .. }
+            | MessageBlockMeta::Prost { block_meta, .. } => Some(block_meta),
+        }
+    }
+
+    fn parent_blockhash(&self, bank_id: Option<BankId>) -> Option<String> {
+        self.block_meta(bank_id)
+            .map(|block_meta| block_meta.parent_blockhash.clone())
+            .filter(|blockhash| !blockhash.is_empty())
+    }
+
+    /// The bank is being received: its block is not built yet and nothing failed it
+    fn bank_incomplete(&self, bank_id: Option<BankId>) -> bool {
+        self.banks
+            .get(&bank_id)
+            .is_some_and(|bank| !bank.block_created && !bank.failed)
+    }
+
+    /// The bank of the block `blockhash`. Banks of one block from several sources:
+    /// the one a status without bank selects, else a complete one, else the latest.
+    fn bank_with_blockhash(&self, blockhash: &str) -> Option<Option<BankId>> {
+        let matches: Vec<Option<BankId>> = self
+            .banks
+            .keys()
+            .copied()
+            .filter(|bank_id| {
+                self.block_meta(*bank_id)
+                    .is_some_and(|block_meta| block_meta.blockhash == blockhash)
+            })
+            .collect();
+        let selected = self.select_bank(None);
+        if matches.contains(&selected) {
+            return Some(selected);
+        }
+        matches
+            .iter()
+            .rev()
+            .find(|bank_id| {
+                self.banks
+                    .get(bank_id)
+                    .is_some_and(|bank| bank.block_created)
+            })
+            .or(matches.last())
+            .copied()
+    }
+
+    /// The confirmed bank, else the only bank (`None` when no data came at all),
+    /// else nothing: several candidates and nothing to choose between them.
+    fn unambiguous_bank(&self) -> Option<Option<BankId>> {
+        if let Some(bank) = self.confirmed_bank {
+            return Some(bank);
+        }
+        let mut banks = self.banks.keys().copied();
+        match (banks.next(), banks.next()) {
+            (None, _) => Some(None),
+            (Some(only), None) => Some(only),
+            _ => None,
         }
     }
 

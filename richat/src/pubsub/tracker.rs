@@ -553,9 +553,13 @@ pub fn subscriptions_worker(
 
     // Messages head
     let receiver = messages.to_receiver();
-    let mut head_processed = messages.get_current_tail(CommitmentLevel::Processed);
-    let mut head_confirmed = messages.get_current_tail(CommitmentLevel::Processed);
-    let mut head_finalized = messages.get_current_tail(CommitmentLevel::Processed);
+    // `get_current_tail` is the last position written; the next message lands
+    // one past it. Reading at the tail itself fails as "lagged" whenever the
+    // channel is still empty, which is every cold start. Each commitment has
+    // its own channel, so each head starts from its own tail.
+    let mut head_processed = messages.get_current_tail(CommitmentLevel::Processed) + 1;
+    let mut head_confirmed = messages.get_current_tail(CommitmentLevel::Confirmed) + 1;
+    let mut head_finalized = messages.get_current_tail(CommitmentLevel::Finalized) + 1;
 
     // Subscriptions filters pool
     let workers = ThreadPoolBuilder::new()

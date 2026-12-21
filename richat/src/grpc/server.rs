@@ -101,6 +101,7 @@ pub struct GrpcServer {
     subscribe_clients: Arc<SegQueue<SubscribeClient>>,
     subscribe_messages_len_max: usize,
     subscribe_messages_replay_len_max: usize,
+    version: Arc<str>,
 }
 
 impl GrpcServer {
@@ -146,6 +147,12 @@ impl GrpcServer {
             subscribe_clients: Arc::new(SegQueue::new()),
             subscribe_messages_len_max: config.stream.messages_len_max,
             subscribe_messages_replay_len_max: config.stream.messages_replay_len_max,
+            version: match &config.version {
+                Some(version) => version
+                    .json(VERSION.create_grpc_version_info().extra.hostname)
+                    .into(),
+                None => VERSION.create_grpc_version_info().json().into(),
+            },
         };
 
         let service = grpc_server.clone().create_service(&config.server);
@@ -1008,7 +1015,7 @@ impl geyser_gen::geyser_server::Geyser for GrpcServer {
         .increment(1);
 
         Ok(Response::new(GetVersionResponse {
-            version: VERSION.create_grpc_version_info().json(),
+            version: self.version.to_string(),
         }))
     }
 }
@@ -1445,6 +1452,7 @@ impl GrpcServer {
             subscribe_clients: Arc::new(SegQueue::new()),
             subscribe_messages_len_max: 4096,
             subscribe_messages_replay_len_max: 4096,
+            version: VERSION.create_grpc_version_info().json().into(),
         };
         let worker = service.clone();
         let thread = std::thread::spawn(move || {
@@ -1468,6 +1476,7 @@ impl GrpcServer {
             subscribe_clients: Arc::new(SegQueue::new()),
             subscribe_messages_len_max: 4096,
             subscribe_messages_replay_len_max: 4096,
+            version: VERSION.create_grpc_version_info().json().into(),
         }
     }
 

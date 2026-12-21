@@ -89,14 +89,25 @@ impl BlockMetaStorage {
         requests_rx: kanal::AsyncReceiver<Request>,
     ) {
         let mut state = State::default();
+        // Both receives live across iterations. kanal drops an item already
+        // handed to a receive future when that future is dropped, so making
+        // new ones in every `select!` lost a request (its caller then got
+        // "failed to wait response") or a slot update whenever the other
+        // branch won the same wakeup.
+        let mut message_recv = Box::pin(messages_rx.recv());
+        let mut request_recv = Box::pin(requests_rx.recv());
         loop {
             tokio::select! {
                 biased;
-                message = messages_rx.recv() => match message {
-                    Ok(message) => state.handle_message(message),
-                    Err(_) => break,
+                message = &mut message_recv => {
+                    message_recv = Box::pin(messages_rx.recv());
+                    match message {
+                        Ok(message) => state.handle_message(message),
+                        Err(_) => break,
+                    }
                 },
-                request = requests_rx.recv() => {
+                request = &mut request_recv => {
+                    request_recv = Box::pin(requests_rx.recv());
                     gauge!(metrics::GRPC_BLOCK_META_QUEUE_SIZE).decrement(1);
                     match request {
                         Ok(Request::GetBlock(tx, commitment)) => {
@@ -295,8 +306,12 @@ impl State {
         commitment: CommitmentLevelProto,
     ) -> Option<(bool, Slot)> {
         let block = self.blocks.get(&self.commitment_slot(commitment))?;
-        let entry = self.blockhashes.get(&blockhash)?;
-        let valid = block.block_height < entry.last_valid_block_height;
+        // Like Yellowstone: a blockhash we do not hold (unknown or expired) is
+        // not valid, rather than an error. None stays for "no block yet".
+        let valid = self
+            .blockhashes
+            .get(&blockhash)
+            .is_some_and(|entry| block.block_height < entry.last_valid_block_height);
         Some((valid, block.slot))
     }
 }
@@ -397,10 +412,39 @@ mod tests {
                 "{slot} {commitment:?}"
             );
         }
-        // expired blockhash is removed
-        assert_eq!(
+        // expired blockhash is removed, and answers not valid like an unknown one
+        assert!(!state.blockhashes.contains_key(&blockhash(1)));
+        assert!(matches!(
             state.is_blockhash_valid(blockhash(1), CommitmentLevelProto::Finalized),
-            None
-        );
+            Some((false, _))
+        ));
+        assert!(matches!(
+            state.is_blockhash_valid("unknown".to_owned(), CommitmentLevelProto::Processed),
+            Some((false, _))
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn requests_are_answered_while_messages_stream_in() {
+        let (storage, _worker) = BlockMetaStorage::new(1024);
+        storage.push(block_meta(10));
+        let pusher = {
+            let storage = storage.clone();
+            tokio::spawn(async move {
+                for slot in 11..200_000 {
+                    storage.push(block_meta(slot));
+                    if slot % 64 == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                }
+            })
+        };
+        for _ in 0..20_000 {
+            storage
+                .get_block(CommitmentLevelProto::Processed)
+                .await
+                .expect("every request is answered");
+        }
+        pusher.await.unwrap();
     }
 }
