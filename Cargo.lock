@@ -3659,6 +3659,7 @@ dependencies = [
  "clap",
  "crossbeam-queue",
  "fastwebsockets",
+ "flate2",
  "foldhash 0.2.0",
  "futures",
  "git-version",

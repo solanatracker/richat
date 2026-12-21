@@ -19,6 +19,8 @@ clap = { workspace = true, features = ["derive"] }
 crossbeam-queue = { workspace = true }
 fastwebsockets = { workspace = true, features = ["upgrade", "unstable-split"] }
 foldhash = { workspace = true }
+# not used directly: selects the gzip backend of tonic, zlib-rs is ~1.5x faster than the default miniz_oxide
+flate2 = { workspace = true, features = ["zlib-rs"] }
 futures = { workspace = true }
 http-body-util = { workspace = true }
 humantime-serde = { workspace = true }

@@ -325,6 +325,15 @@ pub struct ConfigStorage {
         deserialize_with = "deserialize_num_str"
     )]
     pub collector_channel_size: usize,
+    /// Payload bytes the caller→collector queue may hold before the caller waits.
+    /// The queue absorbs bursts of large messages (program deploys rewrite a
+    /// multi-megabyte account many times per block) so the ingest thread is not
+    /// held to the speed of the compressors; nothing is ever dropped.
+    #[serde(
+        default = "ConfigStorage::default_collector_channel_max_bytes",
+        deserialize_with = "deserialize_humansize_usize"
+    )]
+    pub collector_channel_max_bytes: usize,
     /// Bounded channel capacity for the compressor→writer stage.
     #[serde(
         default = "ConfigStorage::default_writer_channel_size",
@@ -386,20 +395,29 @@ impl ConfigStorage {
         256
     }
 
+    // One thread serializes and compresses roughly 450-800 MB/s at zstd-1, which a
+    // burst of large account updates exceeds; chunks are independent and the writer
+    // restores their order, so the stage scales with threads.
     const fn default_compressor_threads() -> usize {
-        1
+        4
     }
 
     const fn default_compressor_channel_size() -> usize {
-        2
+        8
     }
 
+    // Deep on purpose: the ingest thread must not wait for the storage stages on
+    // every burst, `collector_channel_max_bytes` bounds what the queue can pin.
     const fn default_collector_channel_size() -> usize {
-        64
+        262_144
+    }
+
+    const fn default_collector_channel_max_bytes() -> usize {
+        4 * 1024 * 1024 * 1024
     }
 
     const fn default_writer_channel_size() -> usize {
-        2
+        8
     }
 
     const fn default_metric_disk_size_poll_interval() -> Duration {

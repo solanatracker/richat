@@ -11,7 +11,9 @@ use {
         storage::{
             metadata::Metadata,
             reader::{ReplaySelection, ScannedRecord},
-            segments::{COMMITMENT_RECORDS, DecompressedChunk, SegmentReader, WriterCommand},
+            segments::{
+                COMMITMENT_RECORDS, DecompressedChunk, SegmentReader, WriteQueue, WriterCommand,
+            },
         },
         util::SpawnedThreads,
     },
@@ -51,7 +53,7 @@ pub struct SlotIndexValue {
 pub struct Storage {
     metadata: Metadata,
     commitment_mask: u8,
-    write_tx: kanal::Sender<WriterCommand>,
+    write_tx: WriteQueue,
     replay_queue: Arc<Mutex<ReplayQueue>>,
     metric_disk_size_poll_interval: Duration,
 }
@@ -76,6 +78,10 @@ impl Storage {
                 && config.chunk_target_size > 0
                 && config.segment_target_size > 0,
             "storage decode and chunk/segment sizes must be positive"
+        );
+        anyhow::ensure!(
+            config.collector_channel_size > 0 && config.collector_channel_max_bytes > 0,
+            "storage collector channel limits must be positive"
         );
         let segments_path = config.segments_path();
         std::fs::create_dir_all(&segments_path)
@@ -281,7 +287,7 @@ impl Storage {
         message: ParsedMessage,
         commitment: CommitmentLevel,
     ) {
-        let _ = self.write_tx.send(WriterCommand::PushMessage {
+        self.write_tx.send(WriterCommand::PushMessage {
             commitment,
             init,
             slot,
@@ -292,14 +298,12 @@ impl Storage {
     }
 
     pub fn restore_payload(&self, index: u64, message: ParsedMessage) {
-        let _ = self
-            .write_tx
+        self.write_tx
             .send(WriterCommand::RestorePayload { index, message });
     }
 
     pub fn trim_messages(&self, slot: Slot, until: Option<u64>) {
-        let _ = self
-            .write_tx
+        self.write_tx
             .send(WriterCommand::RemoveReplay { slot, until });
     }
 

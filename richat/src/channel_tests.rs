@@ -382,9 +382,20 @@ impl Harness {
     }
 
     fn flush(&self) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        // the write queue no longer holds the caller to the writer's pace, so the
+        // writer may have a backlog here: fail only when it stops making progress
+        let mut deadline = Instant::now() + Duration::from_secs(10);
         let expected = self.sender.as_ref().unwrap().index;
-        while self.messages().storage.as_ref().unwrap().next_index() < expected {
+        let mut flushed = 0;
+        loop {
+            let index = self.messages().storage.as_ref().unwrap().next_index();
+            if index >= expected {
+                break;
+            }
+            if index > flushed {
+                flushed = index;
+                deadline = Instant::now() + Duration::from_secs(10);
+            }
             assert!(Instant::now() < deadline, "writer did not flush");
             thread::sleep(Duration::from_millis(5));
         }

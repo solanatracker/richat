@@ -5,9 +5,11 @@ use {
         metrics::{
             CHANNEL_STORAGE_WRITE_COLLECTOR_INDEX, CHANNEL_STORAGE_WRITE_COMPRESSOR_INDEX,
             CHANNEL_STORAGE_WRITE_INDEX, STORAGE_SEGMENT_CHUNKS_WRITTEN_TOTAL,
-            STORAGE_WRITE_APPEND_SECONDS_TOTAL, STORAGE_WRITE_CHUNK_COMPRESSED_BYTES_TOTAL,
+            STORAGE_WRITE_APPEND_SECONDS_TOTAL, STORAGE_WRITE_BLOCKED_SECONDS_TOTAL,
+            STORAGE_WRITE_CHUNK_COMPRESSED_BYTES_TOTAL,
             STORAGE_WRITE_CHUNK_UNCOMPRESSED_BYTES_TOTAL, STORAGE_WRITE_COMMIT_SECONDS_TOTAL,
-            STORAGE_WRITE_COMPRESS_SECONDS_TOTAL, STORAGE_WRITE_ROTATE_SECONDS_TOTAL,
+            STORAGE_WRITE_COMPRESS_SECONDS_TOTAL, STORAGE_WRITE_QUEUE_BYTES,
+            STORAGE_WRITE_QUEUE_MESSAGES, STORAGE_WRITE_ROTATE_SECONDS_TOTAL,
             STORAGE_WRITE_SERIALIZE_SECONDS_TOTAL, STORAGE_WRITE_TRIM_SECONDS_TOTAL,
         },
         storage::metadata::{
@@ -33,9 +35,12 @@ use {
         fs::{File, OpenOptions},
         io::{Seek, SeekFrom, Write},
         path::{Path, PathBuf},
-        sync::{Arc, Weak},
+        sync::{
+            Arc, Weak,
+            atomic::{AtomicU64, AtomicUsize, Ordering},
+        },
         thread,
-        time::Instant,
+        time::{Duration, Instant},
     },
     tracing::warn,
     zstd::bulk::Compressor,
@@ -94,6 +99,206 @@ pub enum WriterCommand {
         slot: Slot,
         until: Option<u64>,
     },
+}
+
+impl WriterCommand {
+    /// Payload bytes the command keeps alive while it waits in the write queue.
+    /// Counted for every commitment: a promoted message usually shares its
+    /// allocation with the processed one, so this errs on the safe side.
+    fn queue_cost(&self) -> usize {
+        match self {
+            Self::PushMessage { message, .. } => message.size(),
+            Self::RestorePayload { .. } | Self::RemoveReplay { .. } => 0,
+        }
+    }
+}
+
+/// Sending half of the ingest → collector queue.
+///
+/// The ingest thread publishes every message here, so a wait in `send` delays
+/// every subscriber, not just disk replay. The queue is therefore deep and its
+/// memory is bounded in bytes: the caller only waits once `max_bytes` of
+/// payloads are queued (or the message capacity is reached), and it always
+/// waits rather than drops, the journal stays complete and in order.
+#[derive(Debug, Clone)]
+pub struct WriteQueue {
+    tx: kanal::Sender<WriterCommand>,
+    shared: Arc<WriteQueueShared>,
+}
+
+#[derive(Debug)]
+struct WriteQueueShared {
+    max_bytes: usize,
+    bytes: AtomicUsize,
+    messages: AtomicUsize,
+    sends: AtomicU64,
+    blocked_nanos: AtomicU64,
+    blocked_warned_at: AtomicU64,
+    created_at: Instant,
+}
+
+impl WriteQueueShared {
+    fn release(&self, bytes: usize) {
+        self.bytes.fetch_sub(bytes, Ordering::Relaxed);
+        self.messages.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    fn update_metrics(&self) {
+        gauge!(STORAGE_WRITE_QUEUE_BYTES).set(self.bytes.load(Ordering::Relaxed) as f64);
+        gauge!(STORAGE_WRITE_QUEUE_MESSAGES).set(self.messages.load(Ordering::Relaxed) as f64);
+    }
+}
+
+impl WriteQueue {
+    const BLOCKED_POLL: Duration = Duration::from_micros(50);
+    const BLOCKED_WARN_INTERVAL_MS: u64 = 5_000;
+
+    fn new(capacity: usize, max_bytes: usize) -> (Self, WriteQueueReceiver) {
+        let (tx, rx) = kanal::bounded(capacity);
+        let shared = Arc::new(WriteQueueShared {
+            max_bytes,
+            bytes: AtomicUsize::new(0),
+            messages: AtomicUsize::new(0),
+            sends: AtomicU64::new(0),
+            blocked_nanos: AtomicU64::new(0),
+            blocked_warned_at: AtomicU64::new(0),
+            created_at: Instant::now(),
+        });
+        let queue = Self {
+            tx,
+            shared: Arc::clone(&shared),
+        };
+        (queue, WriteQueueReceiver { rx, shared })
+    }
+
+    /// Queues the command, waits only when the queue is over its budget.
+    /// Returns `false` if the storage pipeline is gone.
+    pub fn send(&self, command: WriterCommand) -> bool {
+        let shared = &*self.shared;
+        let bytes = command.queue_cost();
+        let mut blocked_since = None;
+
+        // an oversized message is admitted once the queue drains below the budget
+        if bytes > 0 && shared.bytes.load(Ordering::Relaxed) >= shared.max_bytes {
+            blocked_since = Some(Instant::now());
+            while shared.bytes.load(Ordering::Relaxed) >= shared.max_bytes {
+                if self.tx.is_closed() || self.tx.is_disconnected() {
+                    return false;
+                }
+                thread::sleep(Self::BLOCKED_POLL);
+            }
+        }
+
+        shared.bytes.fetch_add(bytes, Ordering::Relaxed);
+        shared.messages.fetch_add(1, Ordering::Relaxed);
+        let mut command = Some(command);
+        let sent = match self.tx.try_send_option(&mut command) {
+            Ok(true) => true,
+            Ok(false) => {
+                blocked_since.get_or_insert_with(Instant::now);
+                command
+                    .take()
+                    .is_some_and(|command| self.tx.send(command).is_ok())
+            }
+            Err(_) => false,
+        };
+        if !sent {
+            shared.release(bytes);
+        }
+
+        if let Some(since) = blocked_since {
+            self.observe_blocked(since.elapsed());
+        } else if shared
+            .sends
+            .fetch_add(1, Ordering::Relaxed)
+            .is_multiple_of(1024)
+        {
+            shared.update_metrics();
+        }
+        sent
+    }
+
+    fn observe_blocked(&self, elapsed: Duration) {
+        let shared = &*self.shared;
+        gauge!(STORAGE_WRITE_BLOCKED_SECONDS_TOTAL).increment(duration_to_seconds(elapsed));
+        shared.update_metrics();
+        let blocked = shared
+            .blocked_nanos
+            .fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed)
+            + elapsed.as_nanos() as u64;
+
+        let now = shared.created_at.elapsed().as_millis() as u64 + Self::BLOCKED_WARN_INTERVAL_MS;
+        let warned_at = shared.blocked_warned_at.load(Ordering::Relaxed);
+        if now.saturating_sub(warned_at) >= Self::BLOCKED_WARN_INTERVAL_MS
+            && shared
+                .blocked_warned_at
+                .compare_exchange(warned_at, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            shared.blocked_nanos.store(0, Ordering::Relaxed);
+            warn!(
+                blocked_ms = blocked / 1_000_000,
+                queued_bytes = shared.bytes.load(Ordering::Relaxed),
+                queued_messages = shared.messages.load(Ordering::Relaxed),
+                "storage write queue is full, ingest waits for the storage writer \
+                 (raise storage.compressor_threads or storage.collector_channel_max_bytes)"
+            );
+        }
+    }
+
+    #[cfg(test)]
+    fn queued(&self) -> (usize, usize) {
+        (
+            self.shared.messages.load(Ordering::Relaxed),
+            self.shared.bytes.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// Receiving half of the ingest → collector queue, owned by the collector.
+struct WriteQueueReceiver {
+    rx: kanal::Receiver<WriterCommand>,
+    shared: Arc<WriteQueueShared>,
+}
+
+/// Why `WriteQueueReceiver::recv_timeout` returned without a command
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteQueueRecvError {
+    /// Nothing was queued for the whole timeout
+    Timeout,
+    /// Every sender is gone and the queue is drained
+    Closed,
+}
+
+impl WriteQueueReceiver {
+    /// The queue is rarely empty for long, so an empty queue is polled with short
+    /// sleeps. Waiting inside the channel spins and yields instead: that kept the
+    /// collector thread at 100% of a core for a few percent of real work, and made
+    /// every `send` of the ingest thread hand over to a waiting receiver.
+    const POLL_INTERVAL: Duration = Duration::from_micros(100);
+
+    fn recv_timeout(&self, timeout: Duration) -> Result<WriterCommand, WriteQueueRecvError> {
+        let mut waiting_since = None;
+        loop {
+            match self.rx.try_recv() {
+                Ok(Some(command)) => {
+                    self.shared.release(command.queue_cost());
+                    return Ok(command);
+                }
+                Ok(None) => {
+                    let since = *waiting_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= timeout {
+                        // idle: publish the (empty) queue size, senders only sample it
+                        self.shared.update_metrics();
+                        return Err(WriteQueueRecvError::Timeout);
+                    }
+                    thread::sleep(Self::POLL_INTERVAL);
+                }
+                // queued commands are returned before the channel reports closed
+                Err(_) => return Err(WriteQueueRecvError::Closed),
+            }
+        }
+    }
 }
 
 enum CollectorOutput {
@@ -258,7 +463,7 @@ impl PendingChunkMeta {
 fn spawn_collector(
     chunk_target_size: usize,
     serialize_affinity: Option<Vec<usize>>,
-    rx: kanal::Receiver<WriterCommand>,
+    rx: WriteQueueReceiver,
     tx: kanal::Sender<CollectorOutput>,
 ) -> anyhow::Result<SpawnedThread> {
     let th_name = "richatStrgCol".to_owned();
@@ -276,7 +481,7 @@ fn spawn_collector(
 
 fn run_collector(
     chunk_target_size: usize,
-    rx: kanal::Receiver<WriterCommand>,
+    rx: WriteQueueReceiver,
     tx: kanal::Sender<CollectorOutput>,
 ) -> anyhow::Result<()> {
     let mut records: Vec<RawRecord> = Vec::new();
@@ -289,7 +494,7 @@ fn run_collector(
         let mut should_flush = false;
         let mut trim = None;
 
-        closed = match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+        closed = match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(command) => {
                 match command {
                     WriterCommand::RestorePayload { index, message } => {
@@ -327,13 +532,13 @@ fn run_collector(
                 }
                 false
             }
-            Err(kanal::ReceiveErrorTimeout::Timeout) => {
+            Err(WriteQueueRecvError::Timeout) => {
                 should_flush = records
                     .last()
                     .is_some_and(|record| record.commitment == CommitmentLevel::Processed);
                 false
             }
-            Err(_) => true,
+            Err(WriteQueueRecvError::Closed) => true,
         };
 
         if (should_flush || closed) && !pending.is_empty() {
@@ -854,8 +1059,11 @@ fn spawn_writer(
 pub fn spawn_write_pipeline(
     config: &ConfigStorage,
     metadata: Metadata,
-) -> anyhow::Result<(kanal::Sender<WriterCommand>, SpawnedThreads)> {
-    let (write_tx, write_rx) = kanal::bounded(config.collector_channel_size);
+) -> anyhow::Result<(WriteQueue, SpawnedThreads)> {
+    let (write_tx, write_rx) = WriteQueue::new(
+        config.collector_channel_size,
+        config.collector_channel_max_bytes,
+    );
     let (collector_tx, collector_rx) = kanal::bounded(config.compressor_channel_size);
     let (compressor_tx, compressor_rx) = kanal::bounded(config.writer_channel_size);
 
@@ -922,10 +1130,304 @@ mod tests {
         prost::Message as _,
         richat_filter::message::{Message, MessageParserEncoding},
         richat_proto::geyser::{
-            SubscribeUpdate, SubscribeUpdateSlot, subscribe_update::UpdateOneof,
+            SubscribeUpdate, SubscribeUpdateAccount, SubscribeUpdateAccountInfo,
+            SubscribeUpdateSlot, subscribe_update::UpdateOneof,
         },
         std::borrow::Cow,
     };
+
+    fn slot_message(slot: Slot) -> ParsedMessage {
+        Message::parse(Cow::Owned(slot_bytes(slot)), MessageParserEncoding::Prost)
+            .unwrap()
+            .into()
+    }
+
+    /// Account update with `len` bytes of data that depend on `seed`: half of it
+    /// zeroes, like a program buffer account that is being filled.
+    fn account_message(
+        slot: Slot,
+        seed: u64,
+        len: usize,
+        parser: MessageParserEncoding,
+    ) -> ParsedMessage {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut data = vec![0u8; len];
+        for byte in data.iter_mut().take(len / 2) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *byte = state as u8;
+        }
+        let bytes = SubscribeUpdate {
+            filters: vec![],
+            update_oneof: Some(UpdateOneof::Account(SubscribeUpdateAccount {
+                account: Some(SubscribeUpdateAccountInfo {
+                    pubkey: seed.to_le_bytes().repeat(4),
+                    lamports: seed,
+                    owner: vec![7; 32],
+                    data,
+                    write_version: seed,
+                    ..Default::default()
+                }),
+                slot,
+                ..Default::default()
+            })),
+            created_at: Some(prost_types::Timestamp {
+                seconds: 1,
+                nanos: 0,
+            }),
+        }
+        .encode_to_vec();
+        Message::parse(Cow::Owned(bytes), parser).unwrap().into()
+    }
+
+    fn encoded(message: &ParsedMessage) -> Vec<u8> {
+        let message_ref: MessageRef = message.into();
+        FilteredUpdate {
+            filters: FilteredUpdateFilters::new(),
+            filtered_update: message_ref.into(),
+        }
+        .encode_to_vec()
+    }
+
+    fn push_command(slot: Slot, head: u64, index: u64, message: ParsedMessage) -> WriterCommand {
+        WriterCommand::PushMessage {
+            commitment: CommitmentLevel::Processed,
+            init: index == head,
+            slot,
+            head,
+            index,
+            message,
+        }
+    }
+
+    fn storage_config(dir: &Path, overrides: serde_json::Value) -> ConfigStorage {
+        // sizes are read from strings in a config file, set them on the struct
+        let mut overrides = overrides.as_object().unwrap().clone();
+        let chunk_target_size = overrides.remove("chunk_target_size");
+        let mut config = serde_json::json!({ "path": dir });
+        for (key, value) in overrides {
+            config[key] = value;
+        }
+        let mut config: ConfigStorage = serde_json::from_value(config).unwrap();
+        config.chunk_compression = Some(ChunkCompression::Zstd(1));
+        if let Some(size) = chunk_target_size {
+            config.chunk_target_size = size.as_u64().unwrap() as usize;
+        }
+        config
+    }
+
+    /// Runs the whole write pipeline over `messages` and returns how long the
+    /// caller spent in `send` and how long until everything was durable.
+    fn run_pipeline(
+        dir: &Path,
+        overrides: serde_json::Value,
+        messages: Vec<(Slot, u64, ParsedMessage)>,
+    ) -> (Duration, Duration, Metadata) {
+        let config = storage_config(dir, overrides);
+        std::fs::create_dir_all(config.segments_path()).unwrap();
+        let metadata = Metadata::open(&config.metadata_path(), config.segments_path()).unwrap();
+        let (queue, threads) = spawn_write_pipeline(&config, metadata.clone()).unwrap();
+
+        let started_at = Instant::now();
+        for (index, (slot, head, message)) in messages.into_iter().enumerate() {
+            assert!(queue.send(push_command(slot, head, index as u64, message)));
+        }
+        let ingest = started_at.elapsed();
+        drop(queue);
+        for (name, handle) in threads {
+            handle
+                .unwrap()
+                .join()
+                .unwrap_or_else(|_| panic!("{name} panicked"))
+                .unwrap();
+        }
+        (ingest, started_at.elapsed(), metadata)
+    }
+
+    fn read_all(metadata: &Metadata, parser: MessageParserEncoding) -> Vec<(u64, Vec<u8>)> {
+        let mut records = vec![];
+        for chunk in SegmentReader::new(metadata, 0, parser) {
+            let mut chunk = chunk.unwrap();
+            while let Some(record) = chunk.next_selected(None) {
+                let record = record.unwrap();
+                records.push((record.index, encoded(&record.message.unwrap())));
+            }
+        }
+        records
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("richat-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn write_queue_absorbs_a_burst_without_blocking_and_keeps_order() {
+        let (tx, rx) = WriteQueue::new(1024, usize::MAX);
+        let mut bytes = 0;
+        for index in 0..500u64 {
+            let message = account_message(10, index, 4096, MessageParserEncoding::Prost);
+            bytes += message.size();
+            // nobody reads yet: the old 64 message queue blocked here
+            assert!(tx.send(push_command(10, 0, index, message)));
+        }
+        assert_eq!(tx.queued(), (500, bytes));
+
+        let (output_tx, output_rx) = kanal::unbounded();
+        drop(tx); // queued commands stay readable after the sender is gone
+        let collector = thread::spawn(move || run_collector(64 * 1024, rx, output_tx));
+        let mut next_index = 0;
+        while let Ok(output) = output_rx.recv() {
+            let CollectorOutput::RawChunk {
+                first_index,
+                last_index,
+                records,
+                ..
+            } = output
+            else {
+                panic!("expected a data chunk")
+            };
+            assert_eq!(first_index, next_index);
+            assert_eq!(records.len() as u64, last_index - first_index + 1);
+            next_index = last_index + 1;
+        }
+        assert_eq!(next_index, 500);
+        collector.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn write_queue_waits_instead_of_dropping_when_over_budget() {
+        // seeds of the same varint length, so every message has the same size
+        let seed = |index: u64| 1_000 + index;
+        let size = account_message(10, seed(0), 4096, MessageParserEncoding::Prost).size();
+        let (tx, rx) = WriteQueue::new(1024, size * 3);
+        let sender = thread::spawn({
+            let tx = tx.clone();
+            move || {
+                for index in 0..200u64 {
+                    let message =
+                        account_message(10, seed(index), 4096, MessageParserEncoding::Prost);
+                    assert!(tx.send(push_command(10, 0, index, message)));
+                }
+            }
+        });
+
+        // the budget admits three messages, the sender waits with the fourth
+        thread::sleep(Duration::from_millis(100));
+        assert!(!sender.is_finished());
+        assert_eq!(tx.queued(), (3, size * 3));
+
+        for expected in 0..200u64 {
+            let command = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let WriterCommand::PushMessage { index, .. } = command else {
+                panic!("expected a message")
+            };
+            assert_eq!(index, expected);
+            assert!(tx.queued().1 <= size * 3);
+        }
+        sender.join().unwrap();
+        assert_eq!(tx.queued(), (0, 0));
+
+        // a closed pipeline never blocks the caller
+        drop(rx);
+        for index in 200..210u64 {
+            let message = account_message(10, seed(index), 4096, MessageParserEncoding::Prost);
+            assert!(!tx.send(push_command(10, 0, index, message)));
+        }
+        assert_eq!(tx.queued(), (0, 0));
+    }
+
+    #[test]
+    fn parallel_compressors_keep_every_record_in_order() {
+        let dir = temp_dir("parallel-compressors");
+        let parser = MessageParserEncoding::Limited;
+        let mut messages = vec![];
+        let mut expected = vec![];
+        for index in 0..3000u64 {
+            let slot = 100 + index / 50;
+            let head = index - index % 50;
+            // sizes from a few bytes to 300 KiB, so chunks differ a lot in cost
+            let len = match index % 17 {
+                0 => 300 * 1024,
+                1..=4 => 20 * 1024,
+                _ => (index % 500) as usize,
+            };
+            let message = if index % 50 == 0 {
+                slot_message(slot)
+            } else {
+                account_message(slot, index, len, parser)
+            };
+            expected.push((index, encoded(&message)));
+            messages.push((slot, head, message));
+        }
+
+        let (_, _, metadata) = run_pipeline(
+            &dir,
+            serde_json::json!({ "compressor_threads": 4, "chunk_target_size": 65536 }),
+            messages,
+        );
+        assert!(metadata.catalog().chunks.len() > 100);
+        let stored = read_all(&metadata, parser);
+        assert_eq!(stored.len(), expected.len());
+        assert!(
+            stored == expected,
+            "stored records differ from the pushed ones"
+        );
+        drop(metadata);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A burst of large accounts, as when program deploys rewrite a ~2 MB
+    /// account many times per block. Run with
+    /// `cargo test -p richat --lib burst_of_large_accounts -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "writes about 1 GiB to the temp dir twice"]
+    fn burst_of_large_accounts_does_not_stall_ingest() {
+        let parser = MessageParserEncoding::Limited;
+        let burst = || {
+            (0..500u64)
+                .map(|index| {
+                    let slot = 100 + index / 20;
+                    let message = account_message(slot, index % 8, 2 * 1024 * 1024, parser);
+                    (slot, index - index % 20, message)
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // settings of richat 13.0.0: 64 message queue, one compressor
+        let dir = temp_dir("burst-old");
+        let (old_ingest, old_total, metadata) = run_pipeline(
+            &dir,
+            serde_json::json!({
+                "collector_channel_size": 64,
+                "compressor_threads": 1,
+                "compressor_channel_size": 2,
+                "writer_channel_size": 2,
+            }),
+            burst(),
+        );
+        let old_count = read_all(&metadata, parser).len();
+        drop(metadata);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let dir = temp_dir("burst-new");
+        let (new_ingest, new_total, metadata) = run_pipeline(&dir, serde_json::json!({}), burst());
+        let new_count = read_all(&metadata, parser).len();
+        drop(metadata);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        println!(
+            "1 GiB burst of 2 MiB accounts: ingest blocked {old_ingest:?} -> {new_ingest:?}, \
+             durable after {old_total:?} -> {new_total:?}"
+        );
+        assert_eq!((old_count, new_count), (500, 500));
+        // how long until the data is durable depends on the disk (fsync per chunk),
+        // the caller must not be held to it
+        assert!(new_ingest * 5 < old_ingest);
+        let _ = (old_total, new_total);
+    }
 
     fn slot_bytes(slot: Slot) -> Vec<u8> {
         SubscribeUpdate {
@@ -1030,7 +1532,7 @@ mod tests {
 
     #[test]
     fn collector_never_splits_a_commitment_promotion_across_chunks() {
-        let (tx, rx) = kanal::unbounded();
+        let (tx, rx) = WriteQueue::new(16, usize::MAX);
         let (output_tx, output_rx) = kanal::unbounded();
         for (index, commitment) in [
             CommitmentLevel::Confirmed,
@@ -1049,8 +1551,7 @@ mod tests {
                 message: Message::parse(Cow::Owned(slot_bytes(10)), MessageParserEncoding::Prost)
                     .unwrap()
                     .into(),
-            })
-            .unwrap();
+            });
         }
         drop(tx);
         run_collector(1, rx, output_tx).unwrap();

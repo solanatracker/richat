@@ -12,9 +12,19 @@ The minor version will be incremented upon a breaking change and the patch versi
 
 ### Fixes
 
+- richat: a burst of large account updates no longer delays subscribers. The ingest thread published to disk replay storage through a 64 message queue behind a single serialize / compress thread, so ingest was held to that thread's speed whenever the stream exceeded it (for example when a program deploy rewrites a 1-2 MB account many times per block). The queue between ingest and storage is now deep and bounded in bytes, ingest waits only when it is over budget and never drops, the journal stays complete and in order
+- richat: gRPC workers own their clients instead of passing every client through one queue shared by all workers. The shared queue cost two contended operations per client tick, so with many workers it dominated the CPU time of the process and delivery did not scale with the number of workers. A worker now walks its own clients, hands one over when a pass takes long (a client that catches up gets a 200µs slice while others wait) and watches the channel tails when nothing is to send. Fewer `apps.grpc.workers.threads` are needed
+- richat: the storage collector polls an empty queue with short sleeps, it was spinning on a full core
+- richat: gzip for gRPC clients uses `zlib-rs` instead of `miniz_oxide`, about 1.5x faster with a better ratio
+
 ### Features
 
+- richat: `storage.collector_channel_max_bytes` (default `4GiB`), payload bytes the ingest to storage queue may hold before ingest waits
+- richat: metrics `storage_write_queue_messages`, `storage_write_queue_bytes` and `storage_write_blocked_seconds_total`, and a warning in the log when ingest has to wait for storage
+
 ### Breaking
+
+- richat: new `storage` defaults, `compressor_threads: 4` (was 1), `collector_channel_size: 262144` (was 64), `compressor_channel_size: 8` (was 2), `writer_channel_size: 8` (was 2). After a crash the disk journal can miss more of the newest messages than before (what was still queued), a restart already resumes from the live stream
 
 ## 2026-10-21
 

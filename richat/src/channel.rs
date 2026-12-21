@@ -1320,6 +1320,19 @@ pub struct ReceiverSync {
 }
 
 impl ReceiverSync {
+    /// Tail of every commitment channel: a worker that has nothing to send watches
+    /// these instead of polling each of its clients.
+    pub fn tails(&self) -> [u64; 3] {
+        let tail = |shared: Option<&Arc<SharedChannel>>| {
+            shared.map_or(0, |shared| shared.tail.load(Ordering::Relaxed))
+        };
+        [
+            tail(Some(&self.shared_processed)),
+            tail(self.shared_confirmed.as_ref()),
+            tail(self.shared_finalized.as_ref()),
+        ]
+    }
+
     pub fn try_recv(
         &self,
         commitment: CommitmentLevel,

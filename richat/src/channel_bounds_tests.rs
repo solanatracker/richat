@@ -373,3 +373,290 @@ fn rss_kib() -> Option<u64> {
         .ok()?;
     String::from_utf8(output.stdout).ok()?.trim().parse().ok()
 }
+
+/// Every client gets every message exactly once and in order while four workers
+/// own, hand over and drop clients, with client buffers small enough to push back.
+#[test]
+fn workers_deliver_every_message_in_order_to_every_client() {
+    use {
+        crate::grpc::server::{GrpcServer, SubscribeClient},
+        std::sync::atomic::{AtomicBool, Ordering},
+    };
+
+    const CLIENTS: usize = 48;
+    const SLOTS: Slot = 20_000;
+
+    let parser = MessageParserEncoding::Prost;
+    let (mut messages, _threads) = Messages::new(
+        parser,
+        ConfigChannelInner {
+            max_messages: 32_768, // more than SLOTS, a slow client can not lag
+            max_bytes: 1 << 30,
+            max_unfinalized_slots: 1_024,
+            storage: None,
+        },
+        true,
+        false,
+        false,
+        CancellationToken::new(),
+    )
+    .unwrap();
+    let (mut sender, _) = messages.to_sender(1).unwrap();
+
+    let shutdown = CancellationToken::new();
+    let service = GrpcServer::test_workers_service(messages.clone(), shutdown.clone());
+    let workers = (0..4)
+        .map(|index| {
+            let service = service.clone();
+            let shutdown = shutdown.clone();
+            thread::spawn(move || service.test_worker(index, 4, shutdown))
+        })
+        .collect::<Vec<_>>();
+
+    let level = CommitmentLevel::Processed;
+    let clients = (0..CLIENTS)
+        .map(|id| {
+            // a few hundred bytes of buffer: the workers are pushed back all the time
+            let client = SubscribeClient::new(id as u64, 256 + id * 16, 256, Arc::from("test"));
+            {
+                let mut state = client.state_lock();
+                state.commitment = level;
+                state.head = IndexLocation::Memory(messages.get_current_tail(level) + 1);
+                state.filter = Some(filter(level));
+            }
+            service.test_push_client(client.clone());
+            client
+        })
+        .collect::<Vec<_>>();
+
+    // every fourth client goes away half way
+    let leaving = |id: usize| id % 4 == 3;
+    let done = Arc::new(AtomicBool::new(false));
+    let readers = clients
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(id, client)| {
+            let done = Arc::clone(&done);
+            thread::spawn(move || {
+                let mut slots = Vec::with_capacity(SLOTS as usize);
+                let deadline = Instant::now() + Duration::from_secs(60);
+                loop {
+                    while let Some(data) = client.pop_for_test() {
+                        let update = SubscribeUpdate::decode(data.unwrap().as_slice()).unwrap();
+                        slots.push(update_slot(&update));
+                    }
+                    if leaving(id) && slots.len() >= SLOTS as usize / 2 {
+                        client.state_lock().finished = true;
+                        break;
+                    }
+                    if slots.len() >= SLOTS as usize || done.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "client {id} got {}", slots.len());
+                    thread::yield_now();
+                }
+                slots
+            })
+        })
+        .collect::<Vec<_>>();
+
+    for slot in 1..=SLOTS {
+        sender.push(
+            false,
+            "test",
+            message(status(slot, SlotStatus::SlotProcessed), parser),
+        );
+        if slot % 64 == 0 {
+            thread::sleep(Duration::from_micros(50));
+        }
+    }
+
+    for (id, reader) in readers.into_iter().enumerate() {
+        let slots = reader.join().unwrap();
+        let expected = if leaving(id) { SLOTS / 2 } else { SLOTS };
+        assert!(
+            slots.len() as u64 >= expected,
+            "client {id}: {}",
+            slots.len()
+        );
+        // nothing missing, nothing twice, nothing out of order
+        for (index, slot) in slots.iter().enumerate() {
+            assert_eq!(*slot, index as Slot + 1, "client {id}");
+        }
+    }
+    done.store(true, Ordering::Relaxed);
+    shutdown.cancel();
+    for worker in workers {
+        worker.join().unwrap().unwrap();
+    }
+}
+
+/// Delivery speed of the worker pool, run with
+/// `cargo test -p richat --lib bench_worker_delivery -- --ignored --nocapture`
+/// (`WORKERS`, `CLIENTS` from the environment).
+#[test]
+#[ignore = "benchmark"]
+fn bench_worker_delivery() {
+    use {
+        crate::grpc::server::{GrpcServer, SubscribeClient},
+        std::sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    };
+
+    let env = |name: &str, default: usize| {
+        std::env::var(name)
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(default)
+    };
+    let workers_total = env("WORKERS", 4);
+    let clients_total = env("CLIENTS", 120);
+    const READERS: usize = 2;
+    const BURST: usize = 100_000;
+    const PACED: usize = 50_000;
+    const PACE: Duration = Duration::from_micros(40); // 25k messages per second
+
+    let parser = MessageParserEncoding::Prost;
+    let (mut messages, _threads) = Messages::new(
+        parser,
+        ConfigChannelInner {
+            max_messages: 262_144,
+            max_bytes: 1 << 30,
+            max_unfinalized_slots: 1_024,
+            storage: None,
+        },
+        true,
+        false,
+        false,
+        CancellationToken::new(),
+    )
+    .unwrap();
+    let (mut sender, _) = messages.to_sender(1).unwrap();
+    let shutdown = CancellationToken::new();
+    let service = GrpcServer::test_workers_service(messages.clone(), shutdown.clone());
+    let workers = (0..workers_total)
+        .map(|index| {
+            let service = service.clone();
+            let shutdown = shutdown.clone();
+            thread::spawn(move || service.test_worker(index, workers_total, shutdown))
+        })
+        .collect::<Vec<_>>();
+
+    let level = CommitmentLevel::Processed;
+    let clients = (0..clients_total)
+        .map(|id| {
+            let client = SubscribeClient::new(id as u64, 1 << 24, 256, Arc::from("test"));
+            {
+                let mut state = client.state_lock();
+                state.commitment = level;
+                state.head = IndexLocation::Memory(messages.get_current_tail(level) + 1);
+                state.filter = Some(filter(level));
+            }
+            service.test_push_client(client.clone());
+            client
+        })
+        .collect::<Vec<_>>();
+
+    // nanoseconds since `epoch` at which message N was published
+    let epoch = Instant::now();
+    let sent_at = Arc::new(
+        (0..BURST + PACED)
+            .map(|_| AtomicU64::new(0))
+            .collect::<Vec<_>>(),
+    );
+    let delivered = Arc::new(AtomicU64::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let readers = (0..READERS)
+        .map(|reader| {
+            let clients = clients
+                .iter()
+                .skip(reader)
+                .step_by(READERS)
+                .cloned()
+                .collect::<Vec<_>>();
+            let (sent_at, delivered, stop) = (
+                Arc::clone(&sent_at),
+                Arc::clone(&delivered),
+                Arc::clone(&stop),
+            );
+            thread::spawn(move || {
+                let mut received = vec![0usize; clients.len()];
+                let mut delays = Vec::<u32>::with_capacity(PACED * clients.len());
+                while !stop.load(Ordering::Relaxed) {
+                    for (client, received) in clients.iter().zip(received.iter_mut()) {
+                        let count = client.drain_for_test();
+                        if count == 0 {
+                            continue;
+                        }
+                        let now = epoch.elapsed().as_nanos() as u64;
+                        for seq in *received..*received + count {
+                            if seq >= BURST {
+                                let sent = sent_at[seq].load(Ordering::Relaxed);
+                                delays.push(now.saturating_sub(sent).min(u32::MAX as u64) as u32);
+                            }
+                        }
+                        *received += count;
+                        delivered.fetch_add(count as u64, Ordering::Relaxed);
+                    }
+                }
+                delays
+            })
+        })
+        .collect::<Vec<_>>();
+    let wait_for = |total: usize| {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while delivered.load(Ordering::Relaxed) < (total * clients_total) as u64 {
+            assert!(Instant::now() < deadline, "delivery stalled");
+            thread::sleep(Duration::from_micros(200));
+        }
+    };
+
+    // 1. as fast as the workers go
+    let mut slot = 0;
+    let started_at = Instant::now();
+    for _ in 0..BURST {
+        slot += 1;
+        sender.push(
+            false,
+            "test",
+            message(status(slot, SlotStatus::SlotProcessed), parser),
+        );
+    }
+    wait_for(BURST);
+    let burst = started_at.elapsed();
+
+    // 2. at the rate of the live stream: how long after publication a client has it
+    for seq in BURST..BURST + PACED {
+        let next = Instant::now() + PACE;
+        slot += 1;
+        let msg = message(status(slot, SlotStatus::SlotProcessed), parser);
+        sent_at[seq].store(epoch.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        sender.push(false, "test", msg);
+        while Instant::now() < next {
+            std::hint::spin_loop();
+        }
+    }
+    wait_for(BURST + PACED);
+
+    stop.store(true, Ordering::Relaxed);
+    let mut delays = readers
+        .into_iter()
+        .flat_map(|reader| reader.join().unwrap())
+        .collect::<Vec<_>>();
+    delays.sort_unstable();
+    let pct =
+        |p: f64| Duration::from_nanos(delays[((delays.len() - 1) as f64 * p) as usize] as u64);
+    println!(
+        "workers={workers_total} clients={clients_total}: burst {:.2}M deliveries/s, \
+         paced delay p50 {:?} p99 {:?} p99.9 {:?} max {:?}",
+        (BURST * clients_total) as f64 / burst.as_secs_f64() / 1e6,
+        pct(0.5),
+        pct(0.99),
+        pct(0.999),
+        pct(1.0),
+    );
+    shutdown.cancel();
+    for worker in workers {
+        worker.join().unwrap().unwrap();
+    }
+}

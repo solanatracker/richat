@@ -47,6 +47,9 @@ pub const STORAGE_WRITE_APPEND_SECONDS_TOTAL: &str = "storage_write_append_secon
 pub const STORAGE_WRITE_COMMIT_SECONDS_TOTAL: &str = "storage_write_commit_seconds_total";
 pub const STORAGE_WRITE_TRIM_SECONDS_TOTAL: &str = "storage_write_trim_seconds_total";
 pub const STORAGE_WRITE_ROTATE_SECONDS_TOTAL: &str = "storage_write_rotate_seconds_total";
+pub const STORAGE_WRITE_QUEUE_MESSAGES: &str = "storage_write_queue_messages";
+pub const STORAGE_WRITE_QUEUE_BYTES: &str = "storage_write_queue_bytes";
+pub const STORAGE_WRITE_BLOCKED_SECONDS_TOTAL: &str = "storage_write_blocked_seconds_total";
 pub const STORAGE_REPLAY_COMPRESSED_BYTES_TOTAL: &str = "storage_replay_compressed_bytes_total";
 pub const STORAGE_REPLAY_DECOMPRESSED_BYTES_TOTAL: &str = "storage_replay_decompressed_bytes_total";
 pub const STORAGE_DISK_SIZE_BYTES: &str = "storage_disk_size_bytes";
@@ -119,6 +122,9 @@ pub fn setup() -> Result<PrometheusHandle, BuildError> {
     describe_gauge!(STORAGE_WRITE_COMMIT_SECONDS_TOTAL, "Total seconds spent committing storage metadata");
     describe_gauge!(STORAGE_WRITE_TRIM_SECONDS_TOTAL, "Total seconds spent trimming retained storage segments");
     describe_gauge!(STORAGE_WRITE_ROTATE_SECONDS_TOTAL, "Total seconds spent rotating active storage segments");
+    describe_gauge!(STORAGE_WRITE_QUEUE_MESSAGES, "Messages waiting in the storage write queue (ingest to collector)");
+    describe_gauge!(STORAGE_WRITE_QUEUE_BYTES, "Payload bytes waiting in the storage write queue (ingest to collector)");
+    describe_gauge!(STORAGE_WRITE_BLOCKED_SECONDS_TOTAL, "Total seconds the ingest thread waited for the storage write queue");
     describe_counter!(
         STORAGE_REPLAY_COMPRESSED_BYTES_TOTAL,
         "Compressed bytes read from segmented replay storage"

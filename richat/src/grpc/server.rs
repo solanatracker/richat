@@ -76,6 +76,20 @@ pub mod geyser_gen {
     include!(concat!(env!("OUT_DIR"), "/geyser.Geyser.rs"));
 }
 
+/// Outcome of one client tick of a worker
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkerTick {
+    /// The client is gone (stream dropped or an error was sent), forget it
+    Finished,
+    /// Everything the channel has was sent, the client waits for the next message
+    CaughtUp,
+    /// Nothing sent and it is not the channel the client waits for: its buffer is
+    /// full, it replays from disk, or it has no filter yet
+    Waiting,
+    /// Messages were read from the channel
+    Messages { count: usize, caught_up: bool },
+}
+
 #[derive(Debug, Clone)]
 pub struct GrpcServer {
     shutdown: CancellationToken,
@@ -137,6 +151,7 @@ impl GrpcServer {
         let service = grpc_server.clone().create_service(&config.server);
 
         // Spawn workers pool
+        let workers_total = config.workers.threads.threads;
         let workers = config
             .workers
             .threads
@@ -147,6 +162,7 @@ impl GrpcServer {
                     move |index| {
                         grpc_server.worker_messages(
                             index,
+                            workers_total,
                             config.workers.messages_cached_max,
                             config.workers.encoded_cached_max,
                             config
@@ -256,17 +272,10 @@ impl GrpcServer {
         }
     }
 
+    /// Hands a client to the workers: a new one, or one a busy worker gives away.
     #[inline]
     fn push_client(&self, client: SubscribeClient) {
         self.subscribe_clients.push(client);
-    }
-
-    #[inline]
-    fn pop_client(&self, prev_client: Option<SubscribeClient>) -> Option<SubscribeClient> {
-        if let Some(client) = prev_client {
-            self.subscribe_clients.push(client);
-        }
-        self.subscribe_clients.pop()
     }
 
     fn worker_block_meta(
@@ -307,107 +316,219 @@ impl GrpcServer {
         }
     }
 
+    /// Delivery loop of one worker thread.
+    ///
+    /// A client is owned by one worker at a time. Clients used to circulate through
+    /// one queue shared by all workers, two contended queue operations per client
+    /// tick: with many workers that dominated the CPU time of the whole process and
+    /// it bounded how often a client was served. The shared queue now only carries
+    /// new clients and clients a busy worker hands over; a worker walks its own
+    /// clients and, when none of them has anything to send, watches the channel
+    /// tails instead of polling each client again.
+    #[allow(clippy::too_many_arguments)]
     fn worker_messages(
         &self,
         index: usize,
+        workers: usize,
         messages_cached_max: usize,
         encoded_cached_max: usize,
         ticks_without_messages_max: usize,
         messages_max_per_tick: usize,
         shutdown: CancellationToken,
     ) -> anyhow::Result<()> {
+        /// A longer pass means clients waited behind a busy one: give one away
+        const PASS_SHED_AFTER: Duration = Duration::from_micros(200);
+        /// Time slice of one client while the worker serves others too
+        const TICK_BUDGET: Duration = Duration::from_micros(200);
+        /// Longest wait for the channel when every client is caught up
+        const WAIT_CHANNEL: Duration = Duration::from_micros(50);
+        /// Longest wait when a client waits for something else (its buffer, replay, a filter)
+        const WAIT_CLIENT: Duration = Duration::from_micros(10);
+        const SHUTDOWN_COUNTER_LIMIT: i32 = 50_000;
+
         let messages_cached_max = messages_cached_max.next_power_of_two();
-        let mut messages_cache_processed =
-            MessagesCache::new(messages_cached_max, encoded_cached_max);
-        let mut messages_cache_confirmed =
-            MessagesCache::new(messages_cached_max, encoded_cached_max);
-        let mut messages_cache_finalized =
-            MessagesCache::new(messages_cached_max, encoded_cached_max);
+        let mut caches =
+            [(); 3].map(|()| MessagesCache::new(messages_cached_max, encoded_cached_max));
 
         let receiver = self.messages.to_receiver();
-        let mut ticks_without_messages = 0;
-        const SHUTDOWN_COUNTER_LIMIT: i32 = 50_000;
+        let mut clients: Vec<SubscribeClient> = Vec::new();
+        let mut ticks_without_messages = 0usize;
+        let mut skip_intake = false;
+        let mut shed_cursor = 0usize;
         let mut shutdown_counter = 0;
-        let mut prev_client = None;
         loop {
             shutdown_counter += 1;
             if shutdown_counter > SHUTDOWN_COUNTER_LIMIT {
                 shutdown_counter = 0;
                 if shutdown.is_cancelled() {
-                    while self.pop_client(None).is_some() {}
+                    clients.clear();
+                    while self.subscribe_clients.pop().is_some() {}
                     info!("gRPC worker#{index:02} shutdown");
                     return Ok(());
                 }
             }
 
-            // get client and state
-            let Some(client) = self.pop_client(prev_client.take()) else {
+            // one client per pass, so that the workers share them
+            if !std::mem::take(&mut skip_intake)
+                && let Some(client) = self.subscribe_clients.pop()
+            {
+                clients.push(client);
+            }
+            if clients.is_empty() {
                 shutdown_counter += 9;
                 sleep(Duration::from_micros(1));
                 continue;
-            };
-            let mut state = client.state_lock();
-            if state.finished {
+            }
+
+            // taken before the pass: a message published during it ends the wait below
+            let tails = receiver.tails();
+            let pass_started = Instant::now();
+            let budget = (clients.len() > 1).then_some(TICK_BUDGET);
+            let mut pass_messages = 0usize;
+            let mut busiest: Option<(usize, usize)> = None;
+            let mut waiting = false;
+            let mut idx = 0;
+            while idx < clients.len() {
+                let tick = self.worker_tick(
+                    &clients[idx],
+                    &mut caches,
+                    &receiver,
+                    messages_max_per_tick,
+                    budget,
+                );
+                match tick {
+                    WorkerTick::Finished => {
+                        // the last client moves to `idx` and is served next, `busiest`
+                        // points below `idx` and stays valid
+                        clients.swap_remove(idx);
+                        continue;
+                    }
+                    WorkerTick::CaughtUp => {}
+                    WorkerTick::Waiting => waiting = true,
+                    WorkerTick::Messages { count, caught_up } => {
+                        pass_messages += count;
+                        waiting |= !caught_up;
+                        if busiest.is_none_or(|(_, busiest_count)| count > busiest_count) {
+                            busiest = Some((idx, count));
+                        }
+                    }
+                }
+                idx += 1;
+            }
+
+            if pass_messages > 0 {
+                ticks_without_messages = 0;
+                // Clients waited behind a busy one. Keep the busy client (its encoded
+                // updates are cached here) and give another one to the shared queue,
+                // an idle worker takes it within microseconds.
+                if workers > 1 && clients.len() > 1 && pass_started.elapsed() > PASS_SHED_AFTER {
+                    shed_cursor = shed_cursor.wrapping_add(1);
+                    let mut shed_idx = shed_cursor % clients.len();
+                    if busiest.is_some_and(|(busiest_idx, _)| busiest_idx == shed_idx) {
+                        shed_idx = (shed_idx + 1) % clients.len();
+                    }
+                    self.push_client(clients.swap_remove(shed_idx));
+                    skip_intake = true; // let another worker have it
+                }
                 continue;
             }
-            if state.replay_from_slot.is_some()
-                && state.recovery_epoch != self.messages.recovery_epoch(state.commitment)
-            {
-                state.finished = true;
-                client.push_error(Status::data_loss("upstream history gap interrupted replay"));
+            if clients.is_empty() {
                 continue;
             }
-            let ts = Instant::now();
 
-            // filter messages
-            let mut head = match (state.filter.is_some(), state.head) {
-                (true, IndexLocation::Memory(head)) => head,
-                _ => {
-                    drop(state);
-                    prev_client = Some(client);
-                    continue;
+            // sleep a little if no new messages during some ticks
+            ticks_without_messages = ticks_without_messages.saturating_add(clients.len());
+            if ticks_without_messages >= ticks_without_messages_max {
+                ticks_without_messages = 0;
+                shutdown_counter = SHUTDOWN_COUNTER_LIMIT;
+                sleep(Duration::from_micros(1));
+                continue;
+            }
+
+            // Nothing to send. Every caught up client waits for the same thing, a new
+            // message in the channel, so watch the tails (and new clients) instead of
+            // locking and polling each client in a tight loop.
+            let wait = if waiting { WAIT_CLIENT } else { WAIT_CHANNEL };
+            let mut spins = 0u32;
+            while receiver.tails() == tails && self.subscribe_clients.is_empty() {
+                std::hint::spin_loop();
+                spins += 1;
+                if spins.is_multiple_of(16) && pass_started.elapsed() > wait {
+                    break;
                 }
-            };
+            }
+            shutdown_counter += (spins / 16) as i32;
+        }
+    }
 
-            let messages_cache = match state.commitment {
-                CommitmentLevel::Processed => &mut messages_cache_processed,
-                CommitmentLevel::Confirmed => &mut messages_cache_confirmed,
-                CommitmentLevel::Finalized => &mut messages_cache_finalized,
-            };
-            let mut errored = false;
-            let mut pushed = false;
-            let mut messages_counter = 0;
-            let mut messages_len = client.messages_len.load(Ordering::Relaxed);
-            while messages_len <= client.messages_len_max
-                && messages_counter < messages_max_per_tick
+    /// Sends to one client what the channel has for it
+    fn worker_tick(
+        &self,
+        client: &SubscribeClient,
+        caches: &mut [MessagesCache; 3],
+        receiver: &ReceiverSync,
+        messages_max_per_tick: usize,
+        budget: Option<Duration>,
+    ) -> WorkerTick {
+        let mut state = client.state_lock();
+        if state.finished {
+            return WorkerTick::Finished;
+        }
+        if state.replay_from_slot.is_some()
+            && state.recovery_epoch != self.messages.recovery_epoch(state.commitment)
+        {
+            state.finished = true;
+            client.push_error(Status::data_loss("upstream history gap interrupted replay"));
+            return WorkerTick::Finished;
+        }
+
+        // filter messages
+        let mut head = match (state.filter.is_some(), state.head) {
+            (true, IndexLocation::Memory(head)) => head,
+            _ => return WorkerTick::Waiting,
+        };
+
+        let messages_cache = &mut caches[match state.commitment {
+            CommitmentLevel::Processed => 0,
+            CommitmentLevel::Confirmed => 1,
+            CommitmentLevel::Finalized => 2,
+        }];
+        let mut ts = None;
+        let mut errored = false;
+        let mut pushed = false;
+        let mut caught_up = false;
+        let mut messages_counter = 0;
+        let mut messages_len = client.messages_len.load(Ordering::Relaxed);
+        while messages_len <= client.messages_len_max && messages_counter < messages_max_per_tick {
+            let (message, mut encoder) =
+                match messages_cache.try_recv(receiver, state.commitment, head) {
+                    Ok(Some(item)) => {
+                        messages_counter += 1;
+                        head += 1;
+                        state.head = IndexLocation::Memory(head);
+                        item
+                    }
+                    Ok(None) => {
+                        caught_up = true;
+                        break;
+                    }
+                    Err(RecvError::Lagged) => {
+                        client.push_error(Status::data_loss("lagged"));
+                        errored = true;
+                        break;
+                    }
+                    Err(RecvError::Closed) => {
+                        client.push_error(Status::data_loss("closed"));
+                        errored = true;
+                        break;
+                    }
+                };
+            let started_at = *ts.get_or_insert_with(Instant::now);
+
+            if state
+                .replay_from_slot
+                .is_none_or(|slot| message.slot() >= slot)
             {
-                let (message, mut encoder) =
-                    match messages_cache.try_recv(&receiver, state.commitment, head) {
-                        Ok(Some(item)) => {
-                            messages_counter += 1;
-                            head += 1;
-                            state.head = IndexLocation::Memory(head);
-                            item
-                        }
-                        Ok(None) => break,
-                        Err(RecvError::Lagged) => {
-                            client.push_error(Status::data_loss("lagged"));
-                            errored = true;
-                            break;
-                        }
-                        Err(RecvError::Closed) => {
-                            client.push_error(Status::data_loss("closed"));
-                            errored = true;
-                            break;
-                        }
-                    };
-
-                if state
-                    .replay_from_slot
-                    .is_some_and(|slot| message.slot() < slot)
-                {
-                    continue;
-                }
                 let message_ref: MessageRef = message.as_ref().into();
                 if let Some(filter) = state.filter.as_ref() {
                     for update in filter.get_updates_ref(message_ref, state.commitment) {
@@ -421,40 +542,45 @@ impl GrpcServer {
                     }
                 }
             }
-            if messages_counter == 0 {
-                ticks_without_messages += 1;
-            } else {
-                state
-                    .metric_cpu_usage
-                    .increment(duration_to_seconds(ts.elapsed()));
-                ticks_without_messages = 0;
-            }
 
-            // Observe the time from filter set -> first data message pushed
-            // to the client. This is the subscribe handshake latency the
-            // clients actually perceive. Taken-once: only the first push
-            // after the filter was applied records the histogram.
-            if pushed {
-                state.observe_time_to_first_message();
+            // other clients of this worker wait: the rest follows in the next pass
+            if let Some(budget) = budget
+                && messages_counter % 64 == 0
+                && started_at.elapsed() > budget
+            {
+                break;
             }
-            drop(state);
+        }
+        if let Some(started_at) = ts {
+            state
+                .metric_cpu_usage
+                .increment(duration_to_seconds(started_at.elapsed()));
+        }
 
-            if pushed {
-                client.wake();
-            }
+        // Observe the time from filter set -> first data message pushed
+        // to the client. This is the subscribe handshake latency the
+        // clients actually perceive. Taken-once: only the first push
+        // after the filter was applied records the histogram.
+        if pushed {
+            state.observe_time_to_first_message();
+        }
+        drop(state);
 
-            if !errored {
-                prev_client = Some(client);
-            }
+        if pushed {
+            client.wake();
+        }
 
-            // sleep a little if no new messages during some ticks
-            if ticks_without_messages >= ticks_without_messages_max {
-                ticks_without_messages = 0;
-                if let Some(client) = prev_client.take() {
-                    self.push_client(client);
-                }
-                sleep(Duration::from_micros(1));
+        if errored {
+            WorkerTick::Finished
+        } else if messages_counter > 0 {
+            WorkerTick::Messages {
+                count: messages_counter,
+                caught_up,
             }
+        } else if caught_up {
+            WorkerTick::CaughtUp
+        } else {
+            WorkerTick::Waiting
         }
     }
 
@@ -939,6 +1065,19 @@ impl SubscribeClient {
         })
     }
 
+    /// Drops everything queued for the client, returns the number of messages
+    #[cfg(test)]
+    pub(crate) fn drain_for_test(&self) -> usize {
+        let mut count = 0;
+        while let Some(item) = self.messages.pop() {
+            if let Ok((_, data)) = item {
+                self.messages_len.fetch_sub(data.len(), Ordering::Relaxed);
+            }
+            count += 1;
+        }
+        count
+    }
+
     #[inline]
     pub fn state_lock(&self) -> MutexGuard<'_, SubscribeClientState> {
         mutex_lock(&self.state)
@@ -1309,9 +1448,49 @@ impl GrpcServer {
         };
         let worker = service.clone();
         let thread = std::thread::spawn(move || {
-            worker.worker_messages(0, 128, 64 * 1024 * 1024, 100, 100, shutdown)
+            worker.worker_messages(0, 1, 128, 64 * 1024 * 1024, 100, 100, shutdown)
         });
         (service, thread)
+    }
+}
+
+#[cfg(test)]
+impl GrpcServer {
+    /// Service without a worker thread, for tests that run their own workers
+    pub(crate) fn test_workers_service(messages: Messages, shutdown: CancellationToken) -> Self {
+        Self {
+            shutdown,
+            messages,
+            block_meta: None,
+            filter_limits: Arc::new(ConfigFilterLimits::default()),
+            ping_interval: Duration::from_secs(60),
+            subscribe_id: Arc::new(AtomicU64::new(0)),
+            subscribe_clients: Arc::new(SegQueue::new()),
+            subscribe_messages_len_max: 4096,
+            subscribe_messages_replay_len_max: 4096,
+        }
+    }
+
+    pub(crate) fn test_worker(
+        &self,
+        index: usize,
+        workers: usize,
+        shutdown: CancellationToken,
+    ) -> anyhow::Result<()> {
+        // spins like the server worker (no sleep between ticks), two messages per tick
+        self.worker_messages(
+            index,
+            workers,
+            128,
+            64 * 1024 * 1024,
+            usize::MAX,
+            2,
+            shutdown,
+        )
+    }
+
+    pub(crate) fn test_push_client(&self, client: SubscribeClient) {
+        self.push_client(client);
     }
 }
 
