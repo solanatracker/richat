@@ -12,6 +12,16 @@ The minor version will be incremented upon a breaking change and the patch versi
 
 ### Fixes
 
+### Features
+
+### Breaking
+
+## 2026-12-21
+
+- richat-v14.0.0
+
+### Fixes
+
 - richat: a burst of large account updates no longer delays subscribers. The ingest thread published to disk replay storage through a 64 message queue behind a single serialize / compress thread, so ingest was held to that thread's speed whenever the stream exceeded it (for example when a program deploy rewrites a 1-2 MB account many times per block). The queue between ingest and storage is now deep and bounded in bytes, ingest waits only when it is over budget and never drops, the journal stays complete and in order
 - richat: gRPC workers own their clients instead of passing every client through one queue shared by all workers. The shared queue cost two contended operations per client tick, so with many workers it dominated the CPU time of the process and delivery did not scale with the number of workers. A worker now walks its own clients, hands one over when a pass takes long (a client that catches up gets a 200µs slice while others wait) and watches the channel tails when nothing is to send. Fewer `apps.grpc.workers.threads` are needed
 - richat: the storage collector polls an empty queue with short sleeps, it was spinning on a full core
